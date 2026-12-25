@@ -129,7 +129,16 @@ func (s *Server) attempt(p *profile) (bool, *failure) {
 	defer client.Close()
 	stopCancel := context.AfterFunc(ctx, client.Close)
 	defer stopCancel()
-	startup := time.AfterFunc(s.cfg.ConnectTimeout, cancel)
+	var startupMu sync.Mutex
+	startupFinished := false
+	startup := time.AfterFunc(s.cfg.ConnectTimeout, func() {
+		startupMu.Lock()
+		finished := startupFinished
+		startupMu.Unlock()
+		if !finished {
+			cancel()
+		}
+	})
 	defer startup.Stop()
 	desc, _, err := client.Describe(u)
 	if err != nil {
@@ -194,6 +203,9 @@ func (s *Server) attempt(p *profile) (bool, *failure) {
 	case <-ctx.Done():
 		return false, &failure{reason: "first_video_timeout_or_cancelled"}
 	}
+	startupMu.Lock()
+	startupFinished = true
+	startupMu.Unlock()
 	startup.Stop()
 	if ctx.Err() != nil {
 		return false, &failure{reason: "startup_cancelled"}

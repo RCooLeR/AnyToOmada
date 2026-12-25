@@ -54,7 +54,8 @@ func (s *Server) callback(w http.ResponseWriter, request map[string]json.RawMess
 	err := decoder.Decode(&registration)
 	ip, ipErr := netip.ParseAddr(registration.IP)
 	if err != nil || ipErr != nil || !ip.Is4() || ip.IsUnspecified() || ip.IsMulticast() ||
-		registration.IP == "255.255.255.255" || registration.Port < 1 || registration.Port > 65535 ||
+		registration.IP == "255.255.255.255" || (s.allowedRecorderIP != "" && ip.String() != s.allowedRecorderIP) ||
+		registration.Port < 1 || registration.Port > 65535 ||
 		registration.Version != "0101000101" || len(registration.AuthCode) == 0 || len(registration.AuthCode) > 64 ||
 		strings.IndexByte(registration.AuthCode, 0) >= 0 {
 		s.write(w, http.StatusOK, map[string]any{"error_code": unsupportedCode})

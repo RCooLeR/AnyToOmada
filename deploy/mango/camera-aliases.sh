@@ -150,8 +150,8 @@ bring_up() {
   timeout 15 ifup -w "$1" || return 1
   attempt=0
   while [ "$attempt" -lt 10 ]; do
-    status=$(ubus call "network.interface.$1" status) || return 1
-    actual=$(printf '%s' "$status" | jsonfilter -e '@["ipv4-address"][0].address') || return 1
+    status=$(ubus call "network.interface.$1" status 2>/dev/null || true)
+    actual=$(printf '%s' "$status" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null || true)
     [ "$actual" != "$2" ] || return 0
     attempt=$((attempt + 1))
     sleep 1

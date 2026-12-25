@@ -63,7 +63,10 @@ type callback struct {
 	dial   func(context.Context, string, string) (net.Conn, error)
 	// passthrough is wired before registration and dispatches only local virtual
 	// camera management operations after callback authentication.
-	passthrough func(json.RawMessage) json.RawMessage
+	passthrough    func(json.RawMessage) json.RawMessage
+	passthroughCtx func(context.Context, json.RawMessage) json.RawMessage
+	// allowedRecorderIP pins callback registrations to the configured recorder IP.
+	allowedRecorderIP string
 	// credentials is derived and assigned before any recorder registration.
 	credentials *omadalink.ApplicationCredentials
 	// allow, when set, decides from the virtual detection settings whether an
@@ -109,6 +112,9 @@ func newCallback(ctx context.Context, id, ip string, logger *slog.Logger) *callb
 // register replaces a changed registration, cancels its predecessor, and starts one
 // reconnecting worker; identical registrations are idempotent.
 func (c *callback) register(registration omadafront.CallbackRequest) error {
+	if c.allowedRecorderIP != "" && registration.IP != c.allowedRecorderIP {
+		return errors.New("callback recorder IP does not match configured recorder")
+	}
 	c.mu.Lock()
 	if c.closed || c.ctx.Err() != nil {
 		c.mu.Unlock()

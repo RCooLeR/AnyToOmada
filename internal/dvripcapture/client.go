@@ -33,14 +33,15 @@ type received struct {
 // client owns one sequential DVRIP session; its reader goroutine supplies frames while the
 // session loop correlates replies and notifications.
 type client struct {
-	conn      net.Conn
-	device    capture.Device
-	sink      capture.Sink
-	session   uint32
-	requestID uint32
-	frames    <-chan received
-	timings   timings
-	attached  bool
+	conn       net.Conn
+	device     capture.Device
+	sink       capture.Sink
+	session    uint32
+	requestID  uint32
+	frames     <-chan received
+	readerDone <-chan struct{}
+	timings    timings
+	attached   bool
 }
 
 // Run logs identity, firmware, encoder and SmartMotionDetect configuration, plus
@@ -78,6 +79,7 @@ func run(ctx context.Context, device capture.Device, sink capture.Sink, limits t
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	c.frames = frames
+	c.readerDone = done
 	go func() {
 		defer close(done)
 		for {
@@ -240,6 +242,8 @@ func (c *client) rpc(ctx context.Context, method string, params any) (map[string
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("DVRIP %s: %w", method, ctx.Err())
+		case <-c.readerDone:
+			return nil, fmt.Errorf("DVRIP %s: reader closed", method)
 		case packet := <-c.frames:
 			answer, err := c.consume(packet, c.requestID)
 			if err != nil {
@@ -319,6 +323,11 @@ func requireSuccess(answer map[string]any, operation string) error {
 // cleanup attempts detach and logout, reserving half the remaining deadline for logout when
 // a subscription was attempted.
 func (c *client) cleanup(ctx context.Context) error {
+	select {
+	case <-c.readerDone:
+		return nil
+	default:
+	}
 	var cleanupErr error
 	if c.attached {
 		// Reserve half the cleanup window for logout if detach is unanswered.

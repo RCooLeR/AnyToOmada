@@ -64,3 +64,35 @@ func TestCallbackStopUsesOnlyRequestedRecorderEndpoint(t *testing.T) {
 		t.Fatal("stop did not use observed endpoint contract")
 	}
 }
+
+func TestCallbackRegistrationEnforcesAllowedRecorderIP(t *testing.T) {
+	calls := 0
+	s := testServer(t, func(c *Config) {
+		c.AllowedRecorderIP = "192.0.2.150"
+		c.StartCallback = func(CallbackRequest) error { calls++; return nil }
+	})
+	path := login(t, s)
+	_, resp := request(t, s, path, `{"method":"do","nvr_long_connect":{"nvr_connect_start":{"ip":"192.0.2.99","port":6000,"version":"0101000101","auth_code":"test"}}}`)
+	if resp["error_code"] == float64(0) || calls != 0 {
+		t.Fatalf("unexpected recorder IP accepted: resp=%v calls=%d", resp, calls)
+	}
+	_, resp = request(t, s, path, `{"method":"do","nvr_long_connect":{"nvr_connect_start":{"ip":"192.0.2.150","port":6000,"version":"0101000101","auth_code":"test"}}}`)
+	if resp["error_code"] != float64(0) || calls != 1 {
+		t.Fatalf("configured recorder IP rejected: resp=%v calls=%d", resp, calls)
+	}
+}
+
+func TestLoginRateLimitsRepeatedFailures(t *testing.T) {
+	s := testServer(t, nil)
+	bad := `{"method":"do","login":{"username":"fixture-operator","password":"wrong","passwdType":"md5"}}`
+	for i := range loginMaxFailuresPerWindow {
+		code, _ := request(t, s, "/", bad)
+		if code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i+1, code)
+		}
+	}
+	code, _ := request(t, s, "/", bad)
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("throttled attempt status = %d, want 429", code)
+	}
+}

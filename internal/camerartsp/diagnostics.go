@@ -119,6 +119,7 @@ func (s *Server) OnConnClose(context *gortsplib.ServerHandlerOnConnCloseCtx) {
 	s.mu.Lock()
 	delete(s.requests, context.Conn)
 	delete(s.nonces, context.Conn)
+	delete(s.authFailures, context.Conn)
 	requests, tracked := s.connRequests[context.Conn]
 	delete(s.connRequests, context.Conn)
 	s.mu.Unlock()

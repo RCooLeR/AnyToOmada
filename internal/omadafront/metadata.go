@@ -42,9 +42,14 @@ func selectorNames(raw json.RawMessage) ([]string, bool) {
 	return names, true
 }
 
-// readSection resolves supported management leaves from source facts or
-// virtual state; optional PTZ capability discovery can contact the source.
+// readSection resolves supported management leaves using a background context.
 func (s *Server) readSection(module, name string, metadata Metadata) (any, bool) {
+	return s.readSectionContext(context.Background(), module, name, metadata)
+}
+
+// readSectionContext resolves supported management leaves from source facts or
+// virtual state; optional PTZ capability discovery honors ctx cancellation.
+func (s *Server) readSectionContext(ctx context.Context, module, name string, metadata Metadata) (any, bool) {
 	switch {
 	case module == "function" && name == "module_spec":
 		spec := map[string]any{"preview": []string{"local"}, "network": []string{"ethernet"},
@@ -62,9 +67,9 @@ func (s *Server) readSection(module, name string, metadata Metadata) (any, bool)
 		}
 		return spec, true
 	case module == "ptz" && name == "capability" && s.ptz != nil:
-		ctx, cancel := context.WithTimeout(context.Background(), ptzCallTimeout)
+		callCtx, cancel := context.WithTimeout(ctx, ptzCallTimeout)
 		defer cancel()
-		return s.nativePTZCapabilityFields(ctx)
+		return s.nativePTZCapabilityFields(callCtx)
 	case module == "network" && name == "wan_status":
 		// This describes the reachable virtual management interface, not the
 		// source camera's physical link or its unobserved network settings.

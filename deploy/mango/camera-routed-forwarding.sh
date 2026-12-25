@@ -461,7 +461,7 @@ nft -c -f "$backup/change.nft"
 if [ "$action" = check ]; then
   printf 'Camera prerequisites passed: %s/%s installed sections, %s/6 aliases; %s KiB free, %s KiB reserve; target %s.%s-%s, %s policy (%s sections).\n' "$owned_count" "$installed_expected" "$alias_count" "$free_kib" "$required_kib" "$desired_prefix" "$first_suffix" "$last_suffix" "$desired_policy" "$expected_count"
   printf '%s\n' 'Address reservation, old-route retirement, NAS ports and permitted-client traffic remain separate checks.'
-  printf 'Private backup: %s\n' "$backup"
+  rm -rf -- "$backup"
   exit 0
 fi
 if [ "$action" = apply ]; then stage_configuration

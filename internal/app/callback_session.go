@@ -84,11 +84,35 @@ func (c *callback) applicationSession(ctx context.Context, conn net.Conn, attemp
 	messages := make(chan callbackMessage, 8)
 	readErrors := make(chan callbackReadFailure, 1)
 	readerDone := make(chan struct{})
+	type passthroughReply struct {
+		id      uint16
+		frame   []byte
+		failure string
+	}
+	passthroughJobs := make(chan callbackMessage, 8)
+	passthroughReplies := make(chan passthroughReply, 8)
+	passthroughDone := make(chan struct{})
 	readCtx, stopReader := context.WithCancel(ctx)
-	defer func() { stopReader(); _ = conn.Close(); <-readerDone }()
+	defer func() { stopReader(); _ = conn.Close(); <-readerDone; <-passthroughDone }()
 	go func() {
 		defer close(readerDone)
 		c.readCallback(readCtx, conn, messages, readErrors)
+	}()
+	go func() {
+		defer close(passthroughDone)
+		for {
+			select {
+			case <-readCtx.Done():
+				return
+			case msg := <-passthroughJobs:
+				frame, failure := c.preparePassthrough(readCtx, msg)
+				select {
+				case passthroughReplies <- passthroughReply{id: msg.ID, frame: frame, failure: failure}:
+				case <-readCtx.Done():
+					return
+				}
+			}
+		}
 	}()
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
@@ -145,8 +169,11 @@ func (c *callback) applicationSession(ctx context.Context, conn net.Conn, attemp
 					}
 					break
 				}
-				if failure := c.writePassthrough(conn, message); failure != "" {
-					return failure
+				select {
+				case passthroughJobs <- message:
+				default:
+					c.logger.Warn("native passthrough queue full", "message_id", message.ID)
+					return "passthrough_overloaded"
 				}
 			case "auth":
 				frame, accepted, err := authentication.Authenticate(message.ID, message.RequestData)
@@ -164,6 +191,14 @@ func (c *callback) applicationSession(ctx context.Context, conn net.Conn, attemp
 				c.logger.Info("native callback operation unsupported", "message_id", message.ID,
 					"method", callbackMethodLabel(message.Method), "request_shape", omadafront.RequestShape(message.RequestData))
 			}
+		case reply := <-passthroughReplies:
+			if reply.failure != "" {
+				return reply.failure
+			}
+			if err := writeCallback(conn, reply.frame); err != nil {
+				return "passthrough_write"
+			}
+			c.logger.Info("native passthrough response written", "message_id", reply.id)
 		case <-ticker.C:
 			if expired := pending.expire(time.Now()); expired != 0 {
 				c.update(attempt, func(s *callbackStatus) {

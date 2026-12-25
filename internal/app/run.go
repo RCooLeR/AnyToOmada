@@ -166,6 +166,7 @@ func Run(parent context.Context, cfg config.Config, logger *slog.Logger) (runErr
 		}
 		cam.tls = &tls.Config{MinVersion: tls.VersionTLS12, SessionTicketsDisabled: true, Certificates: []tls.Certificate{certificate}}
 		cam.callback = newCallback(ctx, configured.ID, configured.AdvertisedIP, logger.With("camera_id", configured.ID))
+		cam.callback.allowedRecorderIP = configured.RecorderIP
 		if err := cam.callback.configureCredentials(configured.Account.Username, accountPasswords[configured.ID]); err != nil {
 			return errors.New("initialize native callback credentials failed")
 		}
@@ -178,13 +179,14 @@ func Run(parent context.Context, cfg config.Config, logger *slog.Logger) (runErr
 			}
 			ptz = ptzAdapter{controller: cam.ptz, logger: logger.With("camera_id", configured.ID)}
 		}
-		cam.front, err = omadafront.New(omadafront.Config{Username: configured.Account.Username, Password: accountPasswords[configured.ID], IP: configured.AdvertisedIP, MAC: cam.callback.identity.MAC, Logger: logger.With("camera_id", configured.ID), StartCallback: cam.callback.register, StopCallback: cam.callback.stop,
+		cam.front, err = omadafront.New(omadafront.Config{Username: configured.Account.Username, Password: accountPasswords[configured.ID], IP: configured.AdvertisedIP, MAC: cam.callback.identity.MAC, Logger: logger.With("camera_id", configured.ID), StartCallback: cam.callback.register, StopCallback: cam.callback.stop, AllowedRecorderIP: configured.RecorderIP,
 			Metadata: func() omadafront.Metadata { return cameraMetadata(cam, sourceWorkers[configured.SourceID]) }, RTSPDigest: true,
 			ClientCounts: func() (int, int) { return cameraClientCounts(cam) }, Compatibility: compatibility(configured.Compatibility), PTZ: ptz})
 		if err != nil {
 			return errors.New("initialize virtual management failed")
 		}
 		cam.callback.passthrough = cam.front.Passthrough
+		cam.callback.passthroughCtx = cam.front.PassthroughContext
 		cam.callback.allow = cam.front.EventAllowed
 		cam.server = httpServer(cam.front)
 		cam.listener, err = net.Listen("tcp", configured.ManagementAddress)

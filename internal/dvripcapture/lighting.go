@@ -324,11 +324,12 @@ func (l *Lighting) session(ctx context.Context, fn func(lightingCall) error) (re
 		return nil, lightingFailure(method, "response_mismatch", nil)
 	}
 	defer func() {
+		if broken {
+			return
+		}
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		if _, err := call(cleanup, "global.logout", nil); err != nil {
-			result = errors.Join(result, err)
-		}
+		_, _ = call(cleanup, "global.logout", nil)
 	}()
 	return fn(call)
 }

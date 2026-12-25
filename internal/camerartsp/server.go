@@ -64,6 +64,7 @@ type Server struct {
 	requests                               map[*gortsplib.ServerConn]requestObservation
 	connRequests                           map[*gortsplib.ServerConn]int
 	nonces                                 map[*gortsplib.ServerConn]string
+	authFailures                           map[*gortsplib.ServerConn]int
 	wg                                     sync.WaitGroup
 	closeOnce                              sync.Once
 }

@@ -211,6 +211,9 @@ func (s *Server) ptzOperation(ctx context.Context, operation string, fields map[
 			return nil, false
 		}
 		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return s.ptzResult(err), true
+			}
 			if err := s.ptz.RemovePreset(ctx, id); err != nil {
 				return s.ptzResult(err), true
 			}
@@ -276,6 +279,9 @@ func (s *Server) ptzPresetOperation(ctx context.Context, fields map[string]json.
 			return nil, false
 		}
 		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return s.ptzResult(err), true
+			}
 			if err := s.ptz.RemovePreset(ctx, id); err != nil {
 				return s.ptzResult(err), true
 			}

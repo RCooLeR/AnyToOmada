@@ -155,7 +155,11 @@ func run(ctx context.Context, device capture.Device, sink capture.Sink, t timing
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	stopClose := context.AfterFunc(stream, func() { _ = resp.Body.Close() })
+	defer func() {
+		stopClose()
+		_ = resp.Body.Close()
+	}()
 	mediaType, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || !strings.HasPrefix(mediaType, "multipart/") || params["boundary"] == "" {
 		return ErrStream
@@ -168,8 +172,15 @@ func run(ctx context.Context, device capture.Device, sink capture.Sink, t timing
 	defer idle.Stop()
 	parts := make(chan alert, 8)
 	failed := make(chan error, 1)
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		failed <- readParts(resp.Body, params["boundary"], parts, stream.Done())
+	}()
+	defer func() {
+		cancel()
+		_ = resp.Body.Close()
+		<-readerDone
 	}()
 	tracker := newTracker(t.quiet)
 	quiet := time.NewTicker(t.quiet / 4)
@@ -317,18 +328,33 @@ func readParts(body io.Reader, boundary string, parts chan<- alert, done <-chan 
 			}
 		default:
 			// Without a length the part ends at the next boundary line.
-			for len(data) <= maxPart {
+			// Oversized non-alert parts (such as inline snapshots) are skipped up
+			// to the same 8 MiB safety cap used for Content-Length parts.
+			const maxChunklessPart = 8 << 20
+			oversized := false
+			totalBytes := 0
+			for {
 				peek, err := reader.Peek(len(delimiter))
 				if err == nil && string(peek) == delimiter {
 					break
 				}
-				chunk, err := readLine(reader, maxPart-len(data))
-				data = append(data, chunk...)
+				remaining := maxChunklessPart - totalBytes
+				if remaining <= 0 {
+					return ErrStream
+				}
+				chunk, err := readLine(reader, min(maxPart, remaining))
 				if err != nil {
 					return err
 				}
+				totalBytes += len(chunk)
+				if !oversized && len(data)+len(chunk) <= maxPart {
+					data = append(data, chunk...)
+				} else {
+					oversized = true
+					data = nil
+				}
 			}
-			if len(data) > maxPart {
+			if oversized {
 				continue
 			}
 		}

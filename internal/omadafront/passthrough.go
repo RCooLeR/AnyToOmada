@@ -11,6 +11,14 @@ import (
 // configured PTZ controller can send physical control requests. The caller
 // must complete callback authentication before using this entry point.
 func (s *Server) Passthrough(raw json.RawMessage) json.RawMessage {
+	return s.PassthroughContext(context.Background(), raw)
+}
+
+// PassthroughContext dispatches a tunneled management request bounded by ctx.
+func (s *Server) PassthroughContext(ctx context.Context, raw json.RawMessage) json.RawMessage {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	response := map[string]any{"error_code": unsupportedCode}
 	var request map[string]json.RawMessage
 	var method string
@@ -21,14 +29,14 @@ func (s *Server) Passthrough(raw json.RawMessage) json.RawMessage {
 	s.mu.Unlock()
 	ptzHandled := false
 	if valid && s.ptz != nil && isPTZRequest(request) {
-		response, ptzHandled = s.ptzRequest(context.Background(), method, request)
+		response, ptzHandled = s.ptzRequest(ctx, method, request)
 		if !ptzHandled {
 			response = map[string]any{"error_code": unsupportedCode}
 		}
 	}
 	if valid && !ptzHandled {
 		if method == "get" {
-			if value, ok := s.read(request); ok {
+			if value, ok := s.readContext(ctx, request); ok {
 				response = value
 			}
 		} else if method == "do" && len(request) == 2 && emptyJSONObject(request["get_rtsp_info"]) {

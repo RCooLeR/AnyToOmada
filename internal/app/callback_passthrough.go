@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -88,22 +89,35 @@ func decodeCallbackData(raw json.RawMessage, target any, field string) error {
 	return nil
 }
 
-// writePassthrough dispatches a validated tunneled management request and writes its
-// correlated response; the session owner must authenticate the caller first.
-func (c *callback) writePassthrough(conn net.Conn, message callbackMessage) string {
+// preparePassthrough dispatches a validated tunneled management request and encodes
+// its correlated response frame without performing socket writes.
+func (c *callback) preparePassthrough(ctx context.Context, message callbackMessage) ([]byte, string) {
 	request, err := omadalink.DecodePassthroughRequest(message.RequestData)
 	if err != nil {
 		c.logger.Warn("native passthrough request rejected", "message_id", message.ID)
-		return "passthrough_request"
+		return nil, "passthrough_request"
 	}
 	response := json.RawMessage(`{"error_code":-40106}`)
-	if c.passthrough != nil {
+	switch {
+	case c.passthroughCtx != nil:
+		response = c.passthroughCtx(ctx, request)
+	case c.passthrough != nil:
 		response = c.passthrough(request)
 	}
 	frame, err := omadalink.EncodePassthroughResponse(message.ID, response)
 	if err != nil {
 		c.logger.Warn("native passthrough response rejected", "message_id", message.ID)
-		return "passthrough_response"
+		return nil, "passthrough_response"
+	}
+	return frame, ""
+}
+
+// writePassthrough dispatches a validated tunneled management request and writes its
+// correlated response; the session owner must authenticate the caller first.
+func (c *callback) writePassthrough(conn net.Conn, message callbackMessage) string {
+	frame, failure := c.preparePassthrough(c.ctx, message)
+	if failure != "" {
+		return failure
 	}
 	if err := writeCallback(conn, frame); err != nil {
 		return "passthrough_write"

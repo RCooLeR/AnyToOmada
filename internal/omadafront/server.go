@@ -4,6 +4,7 @@
 package omadafront
 
 import (
+	"context"
 	"crypto/md5" // Required by the observed camera protocol, not password storage.
 	"crypto/rand"
 	"crypto/subtle"
@@ -24,10 +25,13 @@ import (
 )
 
 const (
-	unsupportedCode  = -40106
-	unauthorizedCode = -40401
-	maxBodyBytes     = 64 * 1024
-	sessionBytes     = 16
+	unsupportedCode           = -40106
+	unauthorizedCode          = -40401
+	maxBodyBytes              = 64 * 1024
+	sessionBytes              = 16
+	loginRateWindow           = time.Minute
+	loginMaxFailuresPerWindow = 10
+	maxTrackedLoginIPs        = 256
 )
 
 // Config holds explicit proxy credentials and the address reported by the
@@ -49,6 +53,9 @@ type Config struct {
 	// block on dialing or authentication; the worker owns that service lifecycle.
 	StartCallback func(CallbackRequest) error
 	StopCallback  func(string, int)
+	// AllowedRecorderIP pins nvr_connect_start registrations to the configured
+	// recorder IP when non-empty.
+	AllowedRecorderIP string
 	// Metadata supplies current source facts and the virtual software identity.
 	Metadata func() Metadata
 	// RTSPDigest advertises MD5 only when the caller enables it on the media listener.
@@ -87,29 +94,31 @@ type Status struct {
 // settings and sessions. Configured callback and PTZ delegates can perform
 // network operations; session expiry itself needs no background goroutine.
 type Server struct {
-	username       string
-	passwordHash   string
-	ip             string
-	mac            string
-	ttl            time.Duration
-	maxSessions    int
-	logger         *slog.Logger
-	startCallback  func(CallbackRequest) error
-	stopCallback   func(string, int)
-	metadata       func() Metadata
-	rtspDigest     bool
-	clientCounts   func() (int, int)
-	compat         Compatibility
-	virtualTime    *virtualTimeState
-	virtualImaging *virtualImagingState
-	virtualDetect  *virtualDetectionState
-	ptz            PTZ
-	started        time.Time
-	now            func() time.Time
-	// mu guards sessions and status. No HTTP I/O occurs while it is held.
-	mu       sync.Mutex
-	sessions map[string]time.Time
-	status   Status
+	username          string
+	passwordHash      string
+	ip                string
+	mac               string
+	ttl               time.Duration
+	maxSessions       int
+	logger            *slog.Logger
+	startCallback     func(CallbackRequest) error
+	stopCallback      func(string, int)
+	allowedRecorderIP string
+	metadata          func() Metadata
+	rtspDigest        bool
+	clientCounts      func() (int, int)
+	compat            Compatibility
+	virtualTime       *virtualTimeState
+	virtualImaging    *virtualImagingState
+	virtualDetect     *virtualDetectionState
+	ptz               PTZ
+	started           time.Time
+	now               func() time.Time
+	// mu guards sessions, loginThrottle, and status. No HTTP I/O occurs while it is held.
+	mu            sync.Mutex
+	sessions      map[string]time.Time
+	loginThrottle map[string][]time.Time
+	status        Status
 }
 
 // New validates configuration without echoing it and derives the observed
@@ -122,6 +131,14 @@ func New(cfg Config) (*Server, error) {
 	ip, err := netip.ParseAddr(cfg.IP)
 	if err != nil || !ip.Is4() || ip.IsUnspecified() || ip.IsMulticast() {
 		return nil, errors.New("proxy IP must be a specific IPv4 address")
+	}
+	allowedRecorderIP := ""
+	if cfg.AllowedRecorderIP != "" {
+		recIP, recErr := netip.ParseAddr(cfg.AllowedRecorderIP)
+		if recErr != nil || !recIP.Is4() || recIP.IsUnspecified() || recIP.IsMulticast() {
+			return nil, errors.New("allowed recorder IP must be a specific IPv4 address")
+		}
+		allowedRecorderIP = recIP.String()
 	}
 	if cfg.SessionTTL == 0 {
 		cfg.SessionTTL = 15 * time.Minute
@@ -142,8 +159,8 @@ func New(cfg Config) (*Server, error) {
 	}
 	server := &Server{username: cfg.Username, passwordHash: strings.ToUpper(hex.EncodeToString(hash[:])), ip: ip.String(), mac: mac,
 		ttl: cfg.SessionTTL, maxSessions: cfg.MaxSessions, logger: cfg.Logger, started: time.Now(), now: time.Now,
-		startCallback: cfg.StartCallback, stopCallback: cfg.StopCallback, metadata: cfg.Metadata, rtspDigest: cfg.RTSPDigest, clientCounts: cfg.ClientCounts, compat: cfg.Compatibility, ptz: cfg.PTZ,
-		sessions: make(map[string]time.Time), status: Status{Unsupported: make(map[string]uint64), NativeEventsImplemented: cfg.StartCallback != nil}}
+		startCallback: cfg.StartCallback, stopCallback: cfg.StopCallback, allowedRecorderIP: allowedRecorderIP, metadata: cfg.Metadata, rtspDigest: cfg.RTSPDigest, clientCounts: cfg.ClientCounts, compat: cfg.Compatibility, ptz: cfg.PTZ,
+		sessions: make(map[string]time.Time), loginThrottle: make(map[string][]time.Time), status: Status{Unsupported: make(map[string]uint64), NativeEventsImplemented: cfg.StartCallback != nil}}
 	server.virtualTime = newVirtualTimeState(func() time.Time { return server.now() })
 	server.virtualImaging = newVirtualImagingState()
 	server.virtualDetect = newVirtualDetectionState()
@@ -265,7 +282,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/" && method == "do" && len(request) == 2 {
 		if raw, ok := request["login"]; ok {
-			diagnostic.authOutcome, diagnostic.authFailureReason = s.login(w, raw)
+			diagnostic.authOutcome, diagnostic.authFailureReason = s.login(w, r.RemoteAddr, raw)
 			return
 		}
 		if raw, ok := request["user_management"]; ok && encryptInfoRequest(raw) {
@@ -292,7 +309,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if method == "get" {
-		if response, ok := s.read(request); ok {
+		if response, ok := s.readContext(r.Context(), request); ok {
 			diagnostic.operation = successfulReadLabel(request)
 			s.write(w, http.StatusOK, response)
 			return
@@ -338,10 +355,59 @@ func (s *Server) challenge(w http.ResponseWriter) {
 		"data": map[string]any{"code": -40407, "encrypt_type": []string{"1"}, "passwdType": "md5", "nonce": hex.EncodeToString(nonce[:]), "secVersion": "1.0"}})
 }
 
+func remoteHostKey(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return remoteAddr
+}
+
+func (s *Server) loginRateLimitedLocked(key string, now time.Time) bool {
+	cutoff := now.Add(-loginRateWindow)
+	for k, attempts := range s.loginThrottle {
+		kept := attempts[:0]
+		for _, ts := range attempts {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.loginThrottle, k)
+		} else {
+			s.loginThrottle[k] = kept
+		}
+	}
+	return len(s.loginThrottle[key]) >= loginMaxFailuresPerWindow
+}
+
+func (s *Server) recordLoginFailureLocked(key string, now time.Time) {
+	if _, exists := s.loginThrottle[key]; !exists && len(s.loginThrottle) >= maxTrackedLoginIPs {
+		for k := range s.loginThrottle {
+			delete(s.loginThrottle, k)
+			break
+		}
+	}
+	s.loginThrottle[key] = append(s.loginThrottle[key], now)
+}
+
 // login verifies the legacy proof, allocates a bounded expiring session and
 // writes the response. Returned labels describe proof acceptance and the first
 // failed check; they never contain values supplied by the client.
-func (s *Server) login(w http.ResponseWriter, raw json.RawMessage) (string, string) {
+func (s *Server) login(w http.ResponseWriter, remoteAddr string, raw json.RawMessage) (string, string) {
+	now := s.now()
+	clientKey := remoteHostKey(remoteAddr)
+	s.mu.Lock()
+	limited := s.loginRateLimitedLocked(clientKey, now)
+	if limited {
+		s.status.LoginFailures++
+	}
+	s.mu.Unlock()
+	if limited {
+		s.write(w, http.StatusTooManyRequests, map[string]any{"error_code": unauthorizedCode})
+		return "rejected", "rate_limited"
+	}
+
 	var login struct {
 		Username     string `json:"username"`
 		Password     string `json:"password"`
@@ -368,6 +434,7 @@ func (s *Server) login(w http.ResponseWriter, raw json.RawMessage) (string, stri
 	if failureReason != "" {
 		s.mu.Lock()
 		s.status.LoginFailures++
+		s.recordLoginFailureLocked(clientKey, now)
 		s.mu.Unlock()
 		s.challenge(w)
 		return "rejected", failureReason
@@ -378,7 +445,6 @@ func (s *Server) login(w http.ResponseWriter, raw json.RawMessage) (string, stri
 		return "accepted", ""
 	}
 	token := hex.EncodeToString(random[:])
-	now := s.now()
 	s.mu.Lock()
 	s.expire(now)
 	if len(s.sessions) >= s.maxSessions {
@@ -386,6 +452,7 @@ func (s *Server) login(w http.ResponseWriter, raw json.RawMessage) (string, stri
 		s.write(w, http.StatusServiceUnavailable, map[string]any{"error_code": unsupportedCode})
 		return "accepted", ""
 	}
+	delete(s.loginThrottle, clientKey)
 	s.sessions[token] = now.Add(s.ttl)
 	s.status.LoginSuccesses++
 	s.mu.Unlock()
@@ -411,6 +478,10 @@ func (s *Server) authorized(path string) bool {
 // read resolves a bounded set of selectors against one metadata snapshot;
 // unknown sections are omitted, and an entirely unsupported read returns false.
 func (s *Server) read(request map[string]json.RawMessage) (map[string]any, bool) {
+	return s.readContext(context.Background(), request)
+}
+
+func (s *Server) readContext(ctx context.Context, request map[string]json.RawMessage) (map[string]any, bool) {
 	if len(request) < 2 || len(request) > 17 {
 		return nil, false
 	}
@@ -452,7 +523,7 @@ func (s *Server) read(request map[string]json.RawMessage) (map[string]any, bool)
 					} else if rows, ok := s.virtualDetect.table(module, name); ok {
 						sections[name] = rows
 					}
-				} else if body, supported := s.readSection(module, name, metadata); supported {
+				} else if body, supported := s.readSectionContext(ctx, module, name, metadata); supported {
 					sections[name] = body
 				}
 			}

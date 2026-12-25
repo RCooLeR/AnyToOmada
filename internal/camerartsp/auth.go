@@ -14,15 +14,25 @@ import (
 
 // digestRealm matches the realm gortsplib advertised before this verifier
 // replaced it, so previously working clients see an unchanged challenge.
-const digestRealm = "IPCAM"
+const (
+	digestRealm         = "IPCAM"
+	maxRTSPAuthFailures = 10
+)
 
 // authorize returns nil when the request carries valid virtual-account Digest
-// MD5 credentials, otherwise the 401 response to send. A frontend without a
-// virtual account stays anonymous. The nonce is per connection and challenges
-// are repeated for wrong credentials instead of closing the connection.
+// MD5 credentials, otherwise the 401/403 response to send. A frontend without a
+// virtual account stays anonymous. Failed credential attempts are bounded per
+// connection to throttle offline brute-force probes.
 func (s *Server) authorize(connection *gortsplib.ServerConn, request *base.Request) *base.Response {
 	if s.cfg.VirtualUsername == "" {
 		return nil
+	}
+	s.mu.Lock()
+	lockedOut := s.authFailures[connection] >= maxRTSPAuthFailures
+	s.mu.Unlock()
+	if lockedOut {
+		s.logAuthorizationFailure(request, "rate_limited")
+		return &base.Response{StatusCode: base.StatusForbidden}
 	}
 	nonce, err := s.nonce(connection)
 	if err != nil {
@@ -30,7 +40,23 @@ func (s *Server) authorize(connection *gortsplib.ServerConn, request *base.Reque
 	}
 	reason := s.verifyDigest(request, nonce)
 	if reason == "" {
+		s.mu.Lock()
+		delete(s.authFailures, connection)
+		s.mu.Unlock()
 		return nil
+	}
+	if reason != "no_credentials" {
+		s.mu.Lock()
+		if s.authFailures == nil {
+			s.authFailures = make(map[*gortsplib.ServerConn]int)
+		}
+		s.authFailures[connection]++
+		exceeded := s.authFailures[connection] >= maxRTSPAuthFailures
+		s.mu.Unlock()
+		if exceeded {
+			s.logAuthorizationFailure(request, "rate_limited")
+			return &base.Response{StatusCode: base.StatusForbidden}
+		}
 	}
 	s.logAuthorizationFailure(request, reason)
 	return &base.Response{StatusCode: base.StatusUnauthorized, Header: base.Header{
