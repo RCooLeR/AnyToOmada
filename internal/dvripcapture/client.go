@@ -239,22 +239,27 @@ func (c *client) rpc(ctx context.Context, method string, params any) (map[string
 		return nil, err
 	}
 	for {
+		var packet received
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("DVRIP %s: %w", method, ctx.Err())
 		case <-c.readerDone:
-			return nil, fmt.Errorf("DVRIP %s: reader closed", method)
-		case packet := <-c.frames:
-			answer, err := c.consume(packet, c.requestID)
-			if err != nil {
-				return nil, err
+			select {
+			case packet = <-c.frames:
+			default:
+				return nil, fmt.Errorf("DVRIP %s: reader closed", method)
 			}
-			if answer != nil {
-				if err := c.recordResponse(method, params, answer, time.Since(started)); err != nil {
-					return answer, err
-				}
-				return answer, nil
+		case packet = <-c.frames:
+		}
+		answer, err := c.consume(packet, c.requestID)
+		if err != nil {
+			return nil, err
+		}
+		if answer != nil {
+			if err := c.recordResponse(method, params, answer, time.Since(started)); err != nil {
+				return answer, err
 			}
+			return answer, nil
 		}
 	}
 }
